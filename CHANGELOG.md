@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Run idempotent process cleanup on explicit stops even when the service is already down. For modelctl and standalone profiles with stop, status, and start actions, verify shutdown before starting again on restart.
+- Show progress for single-component mutations and report the action, active targets, authority PID, and elapsed time when another operation owns the lifecycle lock.
+
 ## 0.9.0b64 - 2026-11-27
 
 - Retire SSH update and configuration transfer files when an operation finishes. Each attempt uses a private stage; cleanup cannot remove a stage still in use and reports the retained path if a peer disconnects. Installed releases, configuration revisions, and operator-supplied offline archives are unaffected.

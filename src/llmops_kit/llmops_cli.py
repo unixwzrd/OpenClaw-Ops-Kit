@@ -2232,9 +2232,23 @@ def _status_exit_code(payload: list[dict[str, Any]]) -> int:
     return 0
 
 
+def _lifecycle_progress(args: argparse.Namespace):
+    """Show phases for human requests, keeping structured stdout clean."""
+    if args.json and not getattr(args, "progress", False):
+        return None
+
+    def progress(event: str, operation: Any) -> None:
+        print(f"{event}: {operation.component.qualified_id}", file=sys.stderr, flush=True)
+
+    return progress
+
+
 def cmd_component_mutate(args: argparse.Namespace) -> int:
     component = CURRENT_TOPOLOGY.resolve_component(args.component)
-    executor = Executor(CURRENT_TOPOLOGY, sync_runtime=getattr(args, "autosync_lifecycle", False))
+    executor = Executor(
+        CURRENT_TOPOLOGY, progress=_lifecycle_progress(args),
+        sync_runtime=getattr(args, "autosync_lifecycle", False),
+    )
     results = executor.execute_component(
         component,
         args.action,
@@ -2314,16 +2328,10 @@ def cmd_stack_run(args: argparse.Namespace) -> int:
         payload = _collect_status(status_args)
         emit(payload, json_output=args.json)
         return _status_exit_code(payload)
-    progress = None
-    if not args.json or getattr(args, "progress", False):
-        def progress(event: str, operation: Any) -> None:
-            print(
-                f"{event}: {operation.component.qualified_id}",
-                file=sys.stderr,
-                flush=True,
-            )
-
-    executor = Executor(CURRENT_TOPOLOGY, progress=progress, sync_runtime=getattr(args, "autosync_lifecycle", False))
+    executor = Executor(
+        CURRENT_TOPOLOGY, progress=_lifecycle_progress(args),
+        sync_runtime=getattr(args, "autosync_lifecycle", False),
+    )
     operations = stack_operations(args)
     results = executor.execute(operations, force=getattr(args, "force", False))
     emit([result.as_dict() for result in results], json_output=args.json)
@@ -2596,7 +2604,10 @@ def build_parser() -> argparse.ArgumentParser:
         action_parser.add_argument("component")
         action_parser.add_argument("--cascade", action="store_true")
         action_parser.add_argument("--no-deps", action="store_true")
-        action_parser.add_argument("--force", action="store_true")
+        action_parser.add_argument(
+            "--force", action="store_true",
+            help="allow disruption of active dependents; never bypass the lifecycle lock or shutdown verification",
+        )
     for action in ("status", "logs"):
         action_parser = component_sub.add_parser(action)
         action_parser.set_defaults(action=action, func=cmd_component_status)

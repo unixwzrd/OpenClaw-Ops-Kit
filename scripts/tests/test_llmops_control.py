@@ -29,7 +29,7 @@ from llmops_kit.llmops_cli import _validate_host_operation as validate_host_oper
 from llmops_kit.llmops_cli import stack_operations
 from llmops_kit.llmops_config import load_config
 from llmops_kit.llmops_drivers import CommandResult, ComponentObservation, ComponentRunner, DriverError, LogChannelRecord, _launchd_command, build_component_command, resolve_log_channels
-from llmops_kit.llmops_executor import Executor, ExecutionError, Operation, RestartError, component_plan, operation_batches, operation_lock, stack_plan
+from llmops_kit.llmops_executor import Executor, ExecutionError, LifecycleBusyError, Operation, RestartError, component_plan, operation_batches, operation_lock, stack_plan
 from llmops_kit.llmops_inventory import InventoryError, load_inventory
 from llmops_kit.llmops_lifecycle_state import LifecycleStateStore
 from llmops_kit.llmops_paths import resolve_paths
@@ -2152,6 +2152,73 @@ class ExecutorTests(ControlFixture):
         Executor(self.topology, runner=runner).execute_component(target, "restart")
         self.assertEqual(runner.calls, [(target.qualified_id, "restart")])
 
+    def test_stale_process_state_is_removed_on_stop_and_restart(self) -> None:
+        target = replace(self.process_restart_target(), health=replace(
+            self.topology.resolve_component("agent").health, kind="none"
+        ))
+        stale = self.root / "stale.pid"
+        ready = self.root / "ready"
+        self.write_json(self.paths.services_dir / "restart-test.json", {
+            "schema_version": 2, "template_id": "standalone", "name": "restart-test",
+            "actions": {
+                "status": ["/bin/sh", "-c", 'test -f "$1"', "fixture", str(ready)],
+                "stop": ["/bin/rm", "-f", str(stale), str(ready)],
+                "start": ["/bin/sh", "-ec", 'test ! -e "$1"; exec /usr/bin/touch "$2"',
+                          "fixture", str(stale), str(ready)],
+                # The old native action would fail without checking the stale file.
+                "restart": ["/usr/bin/false"],
+            },
+        })
+        for force in (False, True):
+            with self.subTest(force=force):
+                stale.write_text("1234\n", encoding="utf-8")
+                executor = Executor(self.topology)
+                result, = executor.execute([Operation(target, "stop")], force=force)
+                self.assertTrue(result.ok)
+                self.assertFalse(stale.exists())
+                self.assertFalse(ready.exists())
+                stale.write_text("1234\n", encoding="utf-8")
+                result, = executor.execute([Operation(target, "restart")], force=force)
+                self.assertEqual(result.action, "restart")
+                self.assertFalse(stale.exists())
+                self.assertTrue(ready.exists())
+                executor.execute([Operation(target, "stop")], force=force)
+
+    def test_busy_reports_owner_and_force_cannot_steal_lock(self) -> None:
+        lock = self.paths.run_dir / "orchestrator.lock"
+        target = self.topology.resolve_component("chat")
+        runner = FakeRunner()
+        with operation_lock(lock, action="restart") as publish:
+            publish("starting", ["sample:embedding"])
+            with self.assertRaises(LifecycleBusyError) as failure:
+                Executor(self.topology, runner=runner).execute([Operation(target, "stop")], force=True)
+            self.assertEqual(runner.calls, [])
+            self.assertEqual(failure.exception.lifecycle_owner["action"], "restart")
+            self.assertEqual(failure.exception.lifecycle_owner["phase"], "starting")
+            self.assertEqual(failure.exception.lifecycle_owner["targets"], ["sample:embedding"])
+            self.assertEqual(failure.exception.lifecycle_owner["pid"], os.getpid())
+        self.assertEqual(lock.read_text(encoding="utf-8"), "")
+
+    def test_stale_lock_metadata_does_not_block_a_new_operation(self) -> None:
+        lock = self.paths.run_dir / "orchestrator.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text('{"pid":1234,"phase":"starting"}', encoding="utf-8")
+        with operation_lock(lock, action="stop"):
+            self.assertEqual(json.loads(lock.read_text(encoding="utf-8"))["pid"], os.getpid())
+
+    def test_lock_does_not_overwrite_a_symlink_or_hardlink_target(self) -> None:
+        lock = self.paths.run_dir / "orchestrator.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        sentinel = self.root / "unrelated"
+        sentinel.write_text("keep", encoding="utf-8")
+        for link in (lock.symlink_to, lambda target: os.link(target, lock)):
+            link(sentinel)
+            with self.assertRaisesRegex(ExecutionError, "lifecycle lock"):
+                with operation_lock(lock):
+                    self.fail("unsafe lock acquired")
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+            lock.unlink()
+
     @staticmethod
     def execute_in_thread(executor, operations):
         results = []
@@ -2534,7 +2601,7 @@ class ExecutorTests(ControlFixture):
         executor.execute(component_plan(self.topology, chat, "stop"))
         states = LifecycleStateStore(self.paths.lifecycle_state_file).load()
         self.assertEqual(states["sample:chat"], "stopped")
-        self.assertNotIn(("sample:chat", "stop"), runner.calls)
+        self.assertIn(("sample:chat", "stop"), runner.calls)
 
     def test_start_persists_requested_running_state(self) -> None:
         runner = FakeRunner()

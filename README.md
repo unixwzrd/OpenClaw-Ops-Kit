@@ -74,6 +74,10 @@ llmops tui
 
 Starting a component starts missing dependencies. Restarting affects only the requested component unless `--cascade` is supplied. Stopping a component with active dependents requires `--force` or `--cascade`.
 
+For modelctl and standalone process profiles with `stop`, `status`, and `start` actions, restart runs stop, verifies the service is down, then starts it and checks readiness. Standalone stop actions must be idempotent: clear their own stale bookkeeping even if the process already exited, and never signal a PID just because it is in a file. Prefer the supervised SSH tunnel template for new tunnels. `--force` allows an otherwise blocked dependency interruption; it does not ignore a failed shutdown check or take a lock away from a running operation.
+
+If a lifecycle command is already active, the busy message shows its action, current targets, authority PID and elapsed time when known. No new action runs. Retry after the earlier command finishes or use the reported PID to check on it from the authority. An old lock file by itself never blocks a command.
+
 Status reports lifecycle, health-independent uptime, operator condition, observability, owning host, component and toolkit versions, catalog and configuration identity, authority, drift, and last synchronization where available. `authority-only` means the catalog knows the component but the current account has no authorized observation route; it does not mean the component is stopped.
 
 ## Configure And Update

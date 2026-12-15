@@ -4,13 +4,17 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import logging
+import os
+import stat
+import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from itertools import groupby
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional, TextIO
 
 try:
     from llmops_drivers import CommandResult, ComponentRunner, DriverError, build_component_command, restart_actions
@@ -22,6 +26,7 @@ try:
         TopologyError,
         dependency_closure,
         dependent_closure,
+        load_profile,
         topological_order,
     )
 except ModuleNotFoundError:  # pragma: no cover
@@ -34,12 +39,31 @@ except ModuleNotFoundError:  # pragma: no cover
         TopologyError,
         dependency_closure,
         dependent_closure,
+        load_profile,
         topological_order,
     )
 
 
 class ExecutionError(RuntimeError):
     """Raised when a planned lifecycle operation fails."""
+
+
+class LifecycleBusyError(ExecutionError):
+    """A live kernel lock prevented this request from changing anything."""
+
+    def __init__(self, owner: dict[str, Any]) -> None:
+        self.lifecycle_owner = owner
+        action = owner.get("action")
+        targets = owner.get("targets") or []
+        detail = f": {action}" if action else ""
+        if targets:
+            detail += " " + ", ".join(targets)
+        if owner:
+            detail += f" ({owner['phase']}, PID {owner['pid']}, {owner['elapsed_seconds']}s elapsed)"
+        super().__init__(
+            f"another lifecycle operation is running{detail}. "
+            "Nothing was changed. Retry when that operation finishes; --force does not bypass a live lock."
+        )
 
 
 class RestartError(ExecutionError):
@@ -206,20 +230,85 @@ def operation_batches(operations: list[Operation]) -> list[list[Operation]]:
     return batches
 
 
+_LOCK_ACTIONS = {"start", "stop", "restart", "maintenance", "lifecycle"}
+_LOCK_PHASES = {"preflight", "starting", "stopping", "restarting", "maintenance"}
+_LOCK_TARGET_LIMIT = 8
+
+
+def _read_lock_owner(handle: TextIO) -> dict[str, Any]:
+    """Read bounded diagnostics only; flock, not this record, determines ownership."""
+    try:
+        handle.seek(0)
+        record = json.loads(handle.read(4096))
+        if not isinstance(record, dict):
+            return {}
+        action, phase = record.get("action"), record.get("phase")
+        pid, started = record.get("pid"), record.get("started")
+        targets = record.get("targets")
+        now = time.monotonic()
+        if (
+            not isinstance(action, str) or action not in _LOCK_ACTIONS
+            or not isinstance(phase, str) or phase not in _LOCK_PHASES
+            or type(pid) is not int or pid <= 0
+            or type(started) not in (int, float) or not 0 < started <= now
+            or not isinstance(targets, list) or len(targets) > _LOCK_TARGET_LIMIT
+            or not all(isinstance(item, str) and len(item) <= 241 and item.count(":") == 1
+                       and all(part and part.replace("-", "").replace("_", "").replace(".", "").isalnum()
+                               for part in item.split(":")) for item in targets)
+        ):
+            return {}
+        os.kill(pid, 0)
+        return {
+            "action": action, "phase": phase, "pid": pid,
+            "elapsed_seconds": int(now - started), "targets": targets,
+        }
+    except (OSError, ValueError, OverflowError):
+        return {}
+
+
 @contextmanager
-def operation_lock(path: Path) -> Iterator[None]:
-    """Serialize mutating orchestration commands."""
+def operation_lock(path: Path, *, action: str = "maintenance") -> Iterator[Callable[[str, list[str]], None]]:
+    """Serialize mutations and publish the active wave without storing raw argv."""
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+", encoding="utf-8") as handle:
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as exc:
+        raise ExecutionError("could not open the lifecycle lock; check state-directory access") from exc
+    with os.fdopen(fd, "r+", encoding="utf-8") as handle:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+            raise ExecutionError("lifecycle lock is not a private, operator-owned file; ask the operator to inspect it")
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise ExecutionError(f"another lifecycle operation holds {path}") from exc
+            raise LifecycleBusyError(_read_lock_owner(handle)) from exc
+        started = time.monotonic()
+
+        def publish(phase: str, targets: list[str]) -> None:
+            try:
+                handle.seek(0)
+                handle.write(json.dumps({
+                    "action": action, "phase": phase, "pid": os.getpid(), "started": started,
+                    "targets": targets[:_LOCK_TARGET_LIMIT],
+                }))
+                handle.truncate()
+                handle.flush()
+            except OSError:
+                # A diagnostic write is not a reason to skip service cleanup.
+                pass
+
         try:
-            yield
+            publish("maintenance" if action == "maintenance" else "preflight", [])
+            yield publish
         finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            try:
+                handle.seek(0)
+                handle.truncate()
+            except OSError:
+                pass
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 class Executor:
@@ -318,7 +407,11 @@ class Executor:
         )
         lock_path = self.topology.paths.run_dir / "orchestrator.lock"
         state_store = LifecycleStateStore(self.topology.paths.lifecycle_state_file)
-        with operation_lock(lock_path):
+        actions = {op.action for op in operations}
+        label = next(iter(actions)) if len(actions) == 1 and actions <= _LOCK_ACTIONS else "lifecycle"
+        if actions == {"stop", "start"}:
+            label = "restart"
+        with operation_lock(lock_path, action=label) as publish:
             # Preflight before a cascade can stop any of the target's dependents.
             for operation in operations:
                 if operation.action == "restart":
@@ -359,7 +452,7 @@ class Executor:
                     validated = operation_batches(group)
                     batches.extend([group] if action == "start" else validated)
                 for batch in batches:
-                    outcomes = self._execute_batch(batch)
+                    outcomes = self._execute_batch(batch, publish=publish)
                     batch_failure: Optional[Exception] = None
                     for operation, result, newly_started, failure in outcomes:
                         component = operation.component
@@ -391,7 +484,9 @@ class Executor:
                 raise
         return results
 
-    def _execute_batch(self, operations: list[Operation]) -> list[OperationOutcome]:
+    def _execute_batch(
+        self, operations: list[Operation], *, publish: Callable[[str, list[str]], None]
+    ) -> list[OperationOutcome]:
         """Drain in-flight work on failure and retain plan-order rollback evidence."""
 
         starting = operations[0].action == "start"
@@ -411,7 +506,14 @@ class Executor:
                         for index, operation in pending.items()
                         if not starting or not unready.intersection(operation.component.depends_on)
                     ]
-                    for index in ready[:workers - len(futures)]:
+                    admitting = ready[:workers - len(futures)]
+                    active = list(futures.values()) + admitting
+                    if active:
+                        phase = {"start": "starting", "stop": "stopping", "restart": "restarting"}.get(
+                            operations[0].action, "preflight"
+                        )
+                        publish(phase, [operations[index].component.qualified_id for index in active])
+                    for index in admitting:
                         operation = pending.pop(index)
                         event = {
                             "start": "starting",
@@ -497,7 +599,19 @@ class Executor:
                 return operation, replace(result, action="restart"), False, None
             if action == "stop":
                 if not self.runner.is_running(component):
-                    return operation, None, False, None
+                    # Do not reach the older port-based proxy stop helper when it is
+                    # already down: that helper can signal an unrelated port listener.
+                    if component.driver not in {"modelctl", "process", "command", "agent", "tts-bridge"}:
+                        return operation, None, False, None
+                    if component.driver in {"process", "command", "agent"}:
+                        # Read-only profiles such as RTK have no stop hook. A configured stop
+                        # hook, on the other hand, must be safe and idempotent when already down.
+                        profile = load_profile(self.topology.paths, component)
+                        actions = profile.get("actions")
+                        if profile.get("template_id") == "rtk" or (
+                            isinstance(actions, dict) and "stop" not in actions
+                        ):
+                            return operation, None, False, None
                 result = self.runner.run(component, "stop")
                 if not result.ok:
                     return operation, result, False, ExecutionError(

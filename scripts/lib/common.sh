@@ -389,6 +389,8 @@ pid_file_for() {
 
 is_pid_running() {
   local pid="$1"
+  # Corrupt bookkeeping must not be interpreted as a process group (0/-N).
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [[ "$pid" != 1 ]] || return 1
   kill -0 "$pid" >/dev/null 2>&1
 }
 
